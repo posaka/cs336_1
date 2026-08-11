@@ -1,0 +1,7 @@
+interface:
+  display_name: "CS336 Teaching Assistant"
+  short_description: "Guide CS336 students without solving assignments"
+  default_prompt: "Use $cs336-teaching-assistant to guide me through this CS336 question without giving me the solution."
+
+policy:
+  allow_implicit_invocation: false
