@@ -161,3 +161,8 @@ cython_debug/
 
 .ruff_cache/
 *.zip
+profile.prof
+profile_output.txt
+profile_output.lprof
+profile_output_2026-06-03T235456.txt
+profile_output_2026-06-03T233739.txt

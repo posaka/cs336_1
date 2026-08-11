@@ -1,5 +1,15 @@
-def decode_utf8_bytes_to_str_wrong(bytestring: bytes):
-    return "".join([bytes([b]).decode("utf-8") for b in bytestring])
+import time
 
-string1 = "dsadad"
-string1.encode
+from tests.adapters import run_train_bpe
+
+start_time = time.time()
+run_train_bpe(
+        input_path="tests/fixtures/corpus.en",
+        vocab_size=500,
+        special_tokens=["<|endoftext|>"],
+)
+
+end_time = time.time()
+print(end_time - start_time)
+
+
