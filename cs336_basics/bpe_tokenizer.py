@@ -1,8 +1,9 @@
 import os
-import token
+from typing import Iterable, Iterator
 from pydantic import Field
 import regex as re
 import line_profiler
+import json
 
 from collections import defaultdict
 
@@ -60,7 +61,6 @@ def get_frequent_pair(
 ) -> tuple[bytes, bytes]:
     pair, _ = max(pair_count.items(), key=lambda x: (x[1], x[0]))
     return pair
-
 
 
 def _dict_update_add(a: dict, b: dict):
@@ -141,7 +141,6 @@ def train_bpe(
     special_tokens: list[str],
     **kwargs,
 ) -> tuple[dict[int, bytes], list[tuple[bytes, bytes]]]:
-    
 
     # Pretokenize
     pre_token_vocab = pretokenize(input_path, special_tokens)
@@ -150,13 +149,29 @@ def train_bpe(
     merges: list[tuple[bytes, bytes]] = []  # 每次合并的pair（即统计出频次最多的pair）
     vocab_count = 256 + len(special_tokens)
     pair_count, pair_inverted_index = count_pair(pre_token_vocab)
+
+    # ===== DEBUG / PROGRESS =====
+    # 初始词表大小（为了进度显示）
+    initial_vocab_count = vocab_count
+    progress = 0.0
+    # ============================
+
     while(vocab_count < vocab_size):
         merged_pair = get_frequent_pair(pair_count)
         merges.append(merged_pair)
         # 更新
         update(pre_token_vocab, merged_pair, pair_inverted_index, pair_count)
         vocab_count += 1
-    
+
+        # ===== DEBUG / PROGRESS =====
+        # 进度显示
+        new_progress = (vocab_count - initial_vocab_count) / (vocab_size - initial_vocab_count)
+        if new_progress - progress >= 0.01:
+            # print(f"progress: {new_progress * 100}%")
+            progress = new_progress
+        # ============================
+
+
     byte_256_tokens_list = [bytes([i]) for i in range(256)]
     special_tokens_list = [x.encode("utf-8") for x in special_tokens]
     merged_tokens_list = [b"".join(pair) for pair in merges]
@@ -164,3 +179,110 @@ def train_bpe(
     token_vocab = {i: token for i, token in enumerate(token_vocab_list)}
 
     return (token_vocab, merges)
+
+
+class Tokenizer:
+    def __init__(
+        self,
+        vocab: dict[int, bytes],
+        merges: list[tuple[bytes, bytes]],
+        special_tokens: list[str] | None = None,
+    ):
+        self.vocab = dict(vocab)
+        self.merges = merges
+        self.special_tokens = special_tokens
+        # 补上新的special token
+        if special_tokens is not None:
+            for special_token in special_tokens:
+                special_token_bytes = special_token.encode("utf-8")
+                if special_token_bytes not in self.vocab.values():
+                    self.vocab[max(vocab.keys()) + 1] = special_token_bytes
+
+        # 构造反向索引
+        self.token_to_id: dict[bytes, int] = {}
+        for id, token in self.vocab.items():
+            self.token_to_id[token] = id
+
+        # special token的特别反向索引(从str直接到id)
+        if special_tokens is not None:
+            self.special_token_to_id: dict[str, int] = {}
+            for special_token in special_tokens:
+                self.special_token_to_id[special_token] = self.token_to_id[special_token.encode("utf-8")]
+
+    @classmethod
+    def from_files(
+        cls,
+        vocab_filepath: str,
+        merges_filepath: str,
+        special_tokens: list[str] | None = None
+    ):
+        with open(vocab_filepath, "r", encoding="utf-8") as f:
+            vocab_raw: dict[int, str] = json.load(f)
+            vocab = {int(id): bytes.fromhex(token) for id, token in vocab_raw.items()}
+
+        with open(merges_filepath, "r", encoding="utf-8") as f:
+            merges_raw: list[list[str]] = json.load(f)
+            merges = [(bytes.fromhex(first), bytes.fromhex(sec)) for first, sec in merges_raw]
+
+        return cls(vocab, merges, special_tokens)
+
+    def _merge_bytes(
+        self,
+        pre_token: list[bytes]
+    ) -> list[bytes]:
+        updated_pre_token = pre_token
+        for merge in self.merges:
+            pre_token = updated_pre_token
+            new_pre_token = []
+            i = 0
+            while i < len(pre_token):
+                if i < len(pre_token) - 1 and merge == (pre_token[i], pre_token[i + 1]):
+                    new_pre_token.append(b"".join(merge))
+                    i = i + 2
+                else:
+                    new_pre_token.append(pre_token[i])
+                    i = i + 1
+            updated_pre_token = new_pre_token
+        return updated_pre_token
+        
+    def encode(self, text: str) -> list[int]:
+        ids: list[int] = []
+        string_to_ids_cache: dict[str, list[int]] = {}
+        if self.special_tokens is not None:
+            sorted_special_tokens = sorted(self.special_tokens, key=len, reverse=True)
+            pattern = "|".join([re.escape(special_token) for special_token in sorted_special_tokens])
+            chunks = re.split(f"({pattern})", text)
+        else:
+            chunks = [text]
+        for chunk in chunks:
+            if self.special_tokens is not None and chunk in self.special_tokens:  # chunk是special_token
+                if chunk in self.special_token_to_id.keys():
+                    ids.append(self.special_token_to_id[chunk])
+            else:  # 正常片段
+                matches = re.finditer(PAT, chunk)
+
+                for match in matches:  # 逐个pretoken
+                    pre_token_string = match.group()
+                    if pre_token_string in string_to_ids_cache:  # 缓存命中
+                        ids.extend(string_to_ids_cache[pre_token_string])
+                    else:
+                        pre_token_bytes = pre_token_string.encode("utf-8")
+                        pre_token_bytes_list = list([pre_token_bytes[i:i + 1] for i in range(len(pre_token_bytes))])
+                        byte_tokens = self._merge_bytes(pre_token_bytes_list)
+                        token_ids = [self.token_to_id[token] for token in byte_tokens]
+                        ids.extend(token_ids)
+                        string_to_ids_cache[pre_token_string] = token_ids
+        return ids                
+
+    def encode_iterable(self, iterable: Iterable[str]) -> Iterator[int]:
+        for text in iterable:
+            yield from self.encode(text)
+
+    def decode(self, ids: list[int]) -> str:
+        byte_tokens = [self.vocab[id] for id in ids]
+
+        text = b"".join(byte_tokens).decode("utf-8", errors='replace')
+        return text
+            
+
+
