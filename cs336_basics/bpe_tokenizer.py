@@ -4,8 +4,11 @@ from pydantic import Field
 import regex as re
 import line_profiler
 import json
+from concurrent.futures import ProcessPoolExecutor, as_completed
 
-from collections import defaultdict
+from collections import defaultdict, Counter
+
+from cachetools import LRUCache
 
 
 from cs336_basics.pretokenization_example import find_chunk_boundaries
@@ -14,33 +17,55 @@ from cs336_basics.pretokenization_example import find_chunk_boundaries
 PAT = r"""'(?:[sdmt]|ll|ve|re)| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+"""
 
 
+def process_chunk(
+    input_path,
+    start,
+    end,
+    special_tokens
+) -> dict[tuple[bytes, ...], int]:
+    local_vocab: dict[tuple[bytes, ...], int] = {}  # 词库，同时用于计数
+    with open(input_path, "rb") as f:          
+        f.seek(start)
+        chunk = f.read(end - start).decode("utf-8", errors="ignore")
+        sub_chunks = re.split("|".join([re.escape(special_token) for special_token in special_tokens]), chunk)
+
+        # Run pre-tokenization on your chunk and store the counts for each pre-token
+        pre_token_string_matches = (match for sub_chunk in sub_chunks for match in re.finditer(PAT, sub_chunk))
+        for pre_token_string_match in pre_token_string_matches:
+            pre_token_string = pre_token_string_match.group()
+            pre_token = pre_token_string.encode("utf-8")
+            pre_token = tuple([pre_token[i:i + 1] for i in range(len(pre_token))])
+            local_vocab[pre_token] = local_vocab.get(pre_token, 0) + 1
+    return local_vocab
+
 def pretokenize(
     input_path: str | os.PathLike,
     special_tokens: list[str]
 ) -> dict[tuple[bytes, ...], int]:
     
-    pre_token_vocab: dict[tuple[bytes, ...], int] = {}  # 词库，同时用于计数
     with open(input_path, "rb") as f:
-        num_processes = 4
+        num_processes = 32
         boundaries = find_chunk_boundaries(f, num_processes, b"<|endoftext|>")
 
-        # The following is a serial implementation, but you can parallelize this
-        # by sending each start/end pair to a set of processes.
-        
-        for start, end in zip(boundaries[:-1], boundaries[1:]):
-            f.seek(start)
-            chunk = f.read(end - start).decode("utf-8", errors="ignore")
-            sub_chunks = re.split("|".join([re.escape(special_token) for special_token in special_tokens]), chunk)
+    # Parallelized implementation
+    with ProcessPoolExecutor(max_workers=8) as executor:
+        futures = [
+            executor.submit(
+                process_chunk,
+                input_path,
+                start,
+                end,
+                special_tokens
+            )
+            for start, end in zip(boundaries[:-1], boundaries[1:])
+        ]
 
-            # Run pre-tokenization on your chunk and store the counts for each pre-token
-            pre_token_string_matches = [match for sub_chunk in sub_chunks for match in re.finditer(PAT, sub_chunk)]
-            for pre_token_string_match in pre_token_string_matches:
-                pre_token_string = pre_token_string_match.group()
-                pre_token = pre_token_string.encode("utf-8")
-                pre_token = tuple([pre_token[i:i + 1] for i in range(len(pre_token))])
-                pre_token_vocab[pre_token] = pre_token_vocab.get(pre_token, 0) + 1
+        total_vocab = Counter() # pretoken_vocab 总词库
+        for future in as_completed(futures):
+            local_vocab = future.result()
+            total_vocab.update(local_vocab)
 
-    return pre_token_vocab
+    return total_vocab
 
 # @line_profiler.profile
 def count_pair(
@@ -189,7 +214,7 @@ class Tokenizer:
         special_tokens: list[str] | None = None,
     ):
         self.vocab = dict(vocab)
-        self.merges = merges
+        self.merge_ranks = {merge: rank for rank, merge in enumerate(merges)}  # 用字典存储merge，value表示优先级
         self.special_tokens = special_tokens
         # 补上新的special token
         if special_tokens is not None:
@@ -209,6 +234,9 @@ class Tokenizer:
             for special_token in special_tokens:
                 self.special_token_to_id[special_token] = self.token_to_id[special_token.encode("utf-8")]
 
+        # 初始化encode时的缓存
+        self.string_to_ids_cache: dict[str, list[int]] = LRUCache(maxsize=100_000)
+
     @classmethod
     def from_files(
         cls,
@@ -226,28 +254,55 @@ class Tokenizer:
 
         return cls(vocab, merges, special_tokens)
 
+    @staticmethod
+    def _merge_bytes_by_specific_pair(
+        pre_token: list[bytes],
+        pair_to_merge: tuple[bytes, bytes]
+    ) -> list[bytes]:
+        new_pre_token = []
+        i = 0
+        while i < len(pre_token):
+            if i < len(pre_token) - 1 and pair_to_merge == (pre_token[i], pre_token[i + 1]):
+                new_pre_token.append(b"".join(pair_to_merge))
+                i = i + 2
+            else:
+                new_pre_token.append(pre_token[i])
+                i = i + 1
+        return new_pre_token
+
     def _merge_bytes(
         self,
         pre_token: list[bytes]
     ) -> list[bytes]:
-        updated_pre_token = pre_token
-        for merge in self.merges:
-            pre_token = updated_pre_token
-            new_pre_token = []
-            i = 0
-            while i < len(pre_token):
-                if i < len(pre_token) - 1 and merge == (pre_token[i], pre_token[i + 1]):
-                    new_pre_token.append(b"".join(merge))
-                    i = i + 2
-                else:
-                    new_pre_token.append(pre_token[i])
-                    i = i + 1
-            updated_pre_token = new_pre_token
-        return updated_pre_token
+        # updated_pre_token = pre_token
+        # for merge in self.merges:
+        #     pre_token = updated_pre_token
+        #     new_pre_token = []
+        #     i = 0
+        #     while i < len(pre_token):
+        #         if i < len(pre_token) - 1 and merge == (pre_token[i], pre_token[i + 1]):
+        #             new_pre_token.append(b"".join(merge))
+        #             i = i + 2
+        #         else:
+        #             new_pre_token.append(pre_token[i])
+        #             i = i + 1
+        #     updated_pre_token = new_pre_token
+        # return updated_pre_token
+        current_tokens = pre_token
+        while(True):
+            matched_pair, rank = None, float('inf')
+            for pair in zip(current_tokens[:-1], current_tokens[1:]):
+                if pair in self.merge_ranks and self.merge_ranks[pair] < rank:
+                    matched_pair, rank = pair, self.merge_ranks[pair]
+            if matched_pair == None:  # 循环结束条件：已经没有pair是可以合并的
+                break
+            # 合并
+            current_tokens = self._merge_bytes_by_specific_pair(current_tokens, matched_pair)
+        return current_tokens
+
         
     def encode(self, text: str) -> list[int]:
         ids: list[int] = []
-        string_to_ids_cache: dict[str, list[int]] = {}
         if self.special_tokens is not None:
             sorted_special_tokens = sorted(self.special_tokens, key=len, reverse=True)
             pattern = "|".join([re.escape(special_token) for special_token in sorted_special_tokens])
@@ -263,15 +318,15 @@ class Tokenizer:
 
                 for match in matches:  # 逐个pretoken
                     pre_token_string = match.group()
-                    if pre_token_string in string_to_ids_cache:  # 缓存命中
-                        ids.extend(string_to_ids_cache[pre_token_string])
+                    if pre_token_string in self.string_to_ids_cache:  # 缓存命中
+                        ids.extend(self.string_to_ids_cache[pre_token_string])
                     else:
                         pre_token_bytes = pre_token_string.encode("utf-8")
                         pre_token_bytes_list = list([pre_token_bytes[i:i + 1] for i in range(len(pre_token_bytes))])
                         byte_tokens = self._merge_bytes(pre_token_bytes_list)
                         token_ids = [self.token_to_id[token] for token in byte_tokens]
                         ids.extend(token_ids)
-                        string_to_ids_cache[pre_token_string] = token_ids
+                        self.string_to_ids_cache[pre_token_string] = token_ids
         return ids                
 
     def encode_iterable(self, iterable: Iterable[str]) -> Iterator[int]:

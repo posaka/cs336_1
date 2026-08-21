@@ -10,3 +10,10 @@
 2. 有字符不是单个字节的就炸了。比如中文。
 
 3. 看二进制。11000011 00101000是非法的，因为第二个应该是10开头才是正确的接下去
+
+# 2.7 Experiments
+
+1. TinyStories 是 4.06， owt 是 4.49
+2. Encoding owt_sample with TinyStories' tokenizer reduces the compression ratio to 3.35.
+3. 4405 byte/second 187265795.60696414s
+4. 

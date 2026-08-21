@@ -21,6 +21,7 @@ dependencies = [
     "ruff>=0.15.8",
     "scalene>=2.3.0",
     "line-profiler>=5.0.2",
+    "cachetools>=7.1.7",
 ]
 
 [build-system]
