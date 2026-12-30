@@ -29,7 +29,7 @@ class SelfAttention(torch.nn.Module):
         self.d_k = d_model / num_heads
         self.d_v = d_model / num_heads
         if use_rope:
-            self.rope = RoPE(theta=theta, d_k=int(d_model / num_heads), max_seq_len=max_seq_len)
+            self.rope = RoPE(theta=theta, d_k=int(d_model / num_heads), max_seq_len=max_seq_len, device=device)
     
 
     def forward(self, in_features: torch.Tensor, token_positions: torch.Tensor | None = None) -> torch.Tensor:
@@ -50,7 +50,7 @@ class SelfAttention(torch.nn.Module):
             K = self.rope(K, token_positions.unsqueeze(-2))
 
         seq_len = in_features.size(-2)
-        mask = torch.tril(torch.ones(seq_len, seq_len, dtype=torch.bool))
+        mask = torch.tril(torch.ones(seq_len, seq_len, dtype=torch.bool, device=in_features.device))
         result = scaled_dot_product_attention(Q, K, V, mask=mask)
         result = rearrange(result, "... h seq_len d_v -> ... seq_len (h d_v)")
         result = self.output_proj(result)

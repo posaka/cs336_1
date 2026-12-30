@@ -11,7 +11,7 @@ class RMSNorm(torch.nn.Module):
         super().__init__()
         self.eps = eps
         self.weight = torch.nn.Parameter(  # gain
-            torch.empty(
+            torch.ones(
                 d_model,
                 device=device,
                 dtype=dtype,

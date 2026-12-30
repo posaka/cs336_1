@@ -1,6 +1,5 @@
 import argparse
 import numpy as np
-import pickle
 from pathlib import Path
 import time
 
@@ -34,10 +33,9 @@ def main():
     end = time.time()
     print(f"time to tokenize: {end - start}")
 
-    output_name = Path(text_filepath).stem + "_token_ids.pkl"
+    output_name = Path(text_filepath).stem + "_token_ids.bin"
     output_path = Path(output_dir) / output_name
-    with open(output_path, "wb") as f:
-        pickle.dump(token_id_array, f)
+    token_id_array.tofile(output_path)
     print("tokenized and stored successfully")
 
 

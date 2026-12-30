@@ -47,7 +47,7 @@ class TransformerLM(torch.nn.Module):
         self,
         vocab_size: int,
         context_length: int,
-        num_layers,
+        num_layers: int,
         d_model: int,
         num_heads: int,
         d_ff: int,
@@ -56,6 +56,7 @@ class TransformerLM(torch.nn.Module):
         dtype: torch.dtype | None = None,        
     ):
         super().__init__()
+        self.context_length = context_length
         self.token_embeddings = Embedding(vocab_size, d_model, device=device, dtype=dtype)
         self.layers = torch.nn.ModuleList(
             [
@@ -72,7 +73,7 @@ class TransformerLM(torch.nn.Module):
             ]
         )
         self.ln_final = RMSNorm(d_model=d_model, device=device, dtype=dtype)
-        self.lm_head = Linear(in_features=d_model, out_features=vocab_size)
+        self.lm_head = Linear(in_features=d_model, out_features=vocab_size, device=device, dtype=dtype)
 
     def forward(self, n_indices: torch.Tensor) -> torch.Tensor:
         x = self.token_embeddings(n_indices)
